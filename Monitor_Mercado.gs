@@ -479,24 +479,34 @@ function traerDatosInicio_(ctx) {
     if (r.getResponseCode() === 200) {
       const usd = JSON.parse(r.getContentText())
         .filter(x => /^UST\$T/.test(String(x.ticker).trim()) && Number(x.ultimo) > 0);
-      // Contado (CI, plazo 000) y 24hs (plazo 001): si hay más de un registro por plazo, el de más monto.
-      const pick = pl => usd.filter(x => String(x.plazo).trim() === pl)
-        .sort((a, b) => (Number(b.monto) || 0) - (Number(a.monto) || 0))[0];
+      // A3 informa el plazo en días corridos hasta la liquidación: contado = 0; "24hs" = días hasta
+      // el próximo hábil (1 de lunes a jueves, 3 un viernes, 4 un viernes antes de un lunes feriado).
+      // Si hay más de un registro por plazo, se prioriza el segmento Mayorista y después el de más monto.
+      const diasLiq = diaNum_(ctx.liq['2']) - diaNum_(ctx.hoy);
+      const orden = (a, b) => (esMayorista_(b) - esMayorista_(a)) || ((Number(b.monto) || 0) - (Number(a.monto) || 0));
+      const pickCI = () => usd.filter(x => plazoNum_(x) === 0).sort(orden)[0];
+      const pick24 = () => {
+        const exacto = usd.filter(x => plazoNum_(x) === diasLiq).sort(orden)[0];
+        if (exacto) return exacto;
+        const pos = usd.filter(x => plazoNum_(x) > 0);
+        const min = Math.min.apply(null, pos.map(plazoNum_));
+        return pos.filter(x => plazoNum_(x) === min).sort(orden)[0];
+      };
       // Variación = precio actual / último cierre del mismo plazo − 1. A3 no completa "variacion":
       // el cierre sale de cierreAnterior o, si viene vacío, del histórico de FOREX.
       const precio = x => {
         if (!x) return null;
         const ult = Number(x.ultimo);
         const cierre = Number(x.cierreAnterior) > 0 ? Number(x.cierreAnterior)
-          : cierreForexA3_(String(x.ticker).trim(), String(x.plazo).trim(), ctx.hoy);
-        // VWAP del día hasta ahora = monto en pesos / cantidad en dólares. Se descarta si da algo
+          : cierreForexA3_(String(x.ticker).trim(), plazoNum_(x) === 0, ctx.hoy);
+        // VWAP del día hasta ahora = monto en pesos / volumen en dólares. Se descarta si da algo
         // lejos del último operado (más de 3%), por si A3 cambia unidades.
-        const mto = Number(x.monto) || 0, cant = Number(x.cantidad) || 0;
+        const mto = Number(x.monto) || 0, cant = Number(x.volumen) || Number(x.cantidad) || 0;
         const vwap = (mto > 0 && cant > 0 && Math.abs(mto / cant / ult - 1) < 0.03) ? mto / cant : null;
         return { precio: ult, var: cierre > 0 ? ult / cierre - 1 : null, vwap: vwap };
       };
-      d.mayCI = precio(pick('000'));
-      d.may24 = precio(pick('001'));
+      d.mayCI = precio(pickCI());
+      d.may24 = precio(pick24());
       // Referencia para brecha y distancia al techo: contado; si no operó, 24hs.
       d.mayorista = (d.mayCI || d.may24 || {}).precio || null;
 
@@ -518,7 +528,7 @@ function traerDatosInicio_(ctx) {
         let vCI = d.mayCI && d.mayCI.vwap, v24 = d.may24 && d.may24.vwap;
         if (!vCI || !v24) {
           const h = vwapForexHoyA3_(ctx.hoy);
-          vCI = vCI || h['000']; v24 = v24 || h['001'];
+          vCI = vCI || h.ci; v24 = v24 || h.h24;
         }
         if (vCI && v24) {
           const directa = v24 / vCI - 1;
@@ -556,8 +566,9 @@ function traerDatosInicio_(ctx) {
       const dias = JSON.parse(r.getContentText()).filter(x => (x.details || []).length)
         .sort((a, b) => a.fecha < b.fecha ? 1 : -1);
       for (const dia of dias) {
-        const c = dia.details.find(x => /^CAARS/.test(String(x.ticker).trim()) && String(x.plazo).trim() === '001' &&
-          (Number(x.tasaPP) > 0 || Number(x.ultimaTasa) > 0));
+        // Caución a 1 día hábil = el plazo más corto del día (001, o 003/004 un viernes o antes de un feriado).
+        const c = plazoMasCorto_(dia.details.filter(x => /^CAARS/.test(String(x.ticker).trim()) &&
+          (Number(x.tasaPP) > 0 || Number(x.ultimaTasa) > 0)));
         if (c) {
           d.caucion = { pp: Number(c.tasaPP) > 0 ? Number(c.tasaPP) / 100 : null,
                         ultima: Number(c.ultimaTasa) > 0 ? Number(c.ultimaTasa) / 100 : null,
@@ -578,8 +589,8 @@ function traerDatosInicio_(ctx) {
       const dias = JSON.parse(r.getContentText()).filter(x => (x.details || []).length)
         .sort((a, b) => a.fecha < b.fecha ? 1 : -1);
       for (const dia of dias) {
-        const rp = dia.details.find(x => String(x.rueda).trim() === 'REPO' && String(x.moneda).trim() === '$' &&
-          String(x.plazo).trim() === '001' && (Number(x.ultimaTasa) > 0 || Number(x.tasaPP) > 0));
+        const rp = plazoMasCorto_(dia.details.filter(x => String(x.rueda).trim() === 'REPO' && String(x.moneda).trim() === '$' &&
+          (Number(x.ultimaTasa) > 0 || Number(x.tasaPP) > 0)));
         if (rp) {
           d.repo = { pp: Number(rp.tasaPP) > 0 ? Number(rp.tasaPP) / 100 : null,
                      ultima: Number(rp.ultimaTasa) > 0 ? Number(rp.ultimaTasa) / 100 : null,
@@ -624,7 +635,18 @@ function conservarUltimos_(d, hoy) {
   return d;
 }
 
-/** VWAP de hoy del UST$T por plazo ('000', '001') desde el histórico de FOREX de A3 (monto / volumen). */
+/** Plazo de un registro de A3 en días corridos ('000' → 0, '001' → 1, '4' → 4). */
+function plazoNum_(x) { const n = Number(String(x.plazo).trim()); return isNaN(n) ? -1 : n; }
+
+function esMayorista_(x) { return /mayorista/i.test(String(x.segmento || '')) ? 1 : 0; }
+
+/** De una lista de registros de A3, el de plazo positivo más corto (1 día hábil). */
+function plazoMasCorto_(lista) {
+  return lista.filter(x => plazoNum_(x) > 0)
+    .sort((a, b) => (plazoNum_(a) - plazoNum_(b)) || ((Number(b.monto) || 0) - (Number(a.monto) || 0)))[0] || null;
+}
+
+/** VWAP de hoy del UST$T desde el histórico de FOREX de A3 (monto / volumen): {ci, h24}. */
 function vwapForexHoyA3_(hoy) {
   const out = {};
   try {
@@ -632,18 +654,24 @@ function vwapForexHoyA3_(hoy) {
     const r = UrlFetchApp.fetch(A3_URL + 'mercado/titulo/historicoforex?oTitulo=' + q, { muteHttpExceptions: true });
     if (r.getResponseCode() !== 200) return out;
     JSON.parse(r.getContentText()).filter(x => String(x.fecha).slice(0, 10) === hoy).forEach(dia => {
-      (dia.details || []).filter(y => /^UST\$T/.test(String(y.ticker).trim())).forEach(y => {
-        const pl = String(y.plazo).trim(), mto = Number(y.monto) || 0, vol = Number(y.volumen) || 0;
+      const usd = (dia.details || []).filter(y => /^UST\$T/.test(String(y.ticker).trim()));
+      const vw = y => {
+        if (!y) return null;
+        const mto = Number(y.monto) || 0, vol = Number(y.volumen) || 0;
         const ult = Number(y.ultimo) || Number(y.precioCierre) || 0;
-        if (mto > 0 && vol > 0 && (!ult || Math.abs(mto / vol / ult - 1) < 0.03)) out[pl] = mto / vol;
-      });
+        return (mto > 0 && vol > 0 && (!ult || Math.abs(mto / vol / ult - 1) < 0.03)) ? mto / vol : null;
+      };
+      const ci = usd.filter(y => plazoNum_(y) === 0)
+        .sort((a, b) => (esMayorista_(b) - esMayorista_(a)) || ((Number(b.monto) || 0) - (Number(a.monto) || 0)))[0];
+      out.ci = vw(ci);
+      out.h24 = vw(plazoMasCorto_(usd));
     });
   } catch (e) { Logger.log('A3 VWAP FOREX: ' + e); }
   return out;
 }
 
-/** Último precio de cierre de un ticker FOREX de A3 (mismo plazo), de un día anterior a hoy. */
-function cierreForexA3_(ticker, plazo, hoy) {
+/** Último cierre de un ticker FOREX de A3 de un día anterior a hoy: contado, o el plazo 24hs de ese día. */
+function cierreForexA3_(ticker, contado, hoy) {
   try {
     const desde = Utilities.formatDate(new Date(Date.now() - 10 * 864e5), TZ, 'yyyy-MM-dd');
     const q = encodeURIComponent(JSON.stringify({ fechaDesde: desde, fechaHasta: hoy }));
@@ -652,7 +680,10 @@ function cierreForexA3_(ticker, plazo, hoy) {
     const dias = JSON.parse(r.getContentText()).filter(x => String(x.fecha).slice(0, 10) < hoy)
       .sort((a, b) => a.fecha < b.fecha ? 1 : -1);
     for (const dia of dias) {
-      const x = (dia.details || []).find(y => String(y.ticker).trim() === ticker && String(y.plazo).trim() === plazo);
+      const del = (dia.details || []).filter(y => String(y.ticker).trim() === ticker);
+      const x = contado ? del.filter(y => plazoNum_(y) === 0)
+        .sort((a, b) => (esMayorista_(b) - esMayorista_(a)) || ((Number(b.monto) || 0) - (Number(a.monto) || 0)))[0]
+        : plazoMasCorto_(del);
       const c = x ? (Number(x.precioCierre) || Number(x.ultimo) || 0) : 0;
       if (c > 0) return c;
     }
