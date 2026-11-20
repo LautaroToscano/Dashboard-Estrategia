@@ -1,7 +1,8 @@
-# Monitor de Renta Fija Argentina
+# Monitor de Mercado Argentino
 
 Planilla de Google Sheets que se actualiza sola durante la rueda y muestra, para el mercado argentino:
 
+- **Inicio**: tablero resumen con dólar (mayorista contado y 24hs, minorista, MEP, CCL, brecha y canje), banda cambiaria, tasas en pesos (caución, pase mayorista, REPO, TAMAR) y riesgo (riesgo país y tasa a 10 años de EE.UU.).
 - **Soberanos en USD**: matriz de retornos según la TIR de salida a los próximos dos cierres de semestre.
 - **Riesgo País**: retornos de Globales (ley NY) y Bonares (ley AR) ante distintos escenarios de riesgo país.
 - **Carry trade**: retorno en USD de cada letra según el tipo de cambio al vencimiento y dólar breakeven.
@@ -26,11 +27,16 @@ Un activador corre la actualización cada 15 minutos en días hábiles, de 11 a 
 
 | Dato | Fuente |
 |---|---|
-| Precios de bonos, LECAPs y BONCAPs (CI y 24hs) | BYMA, datos públicos (demora aprox. 20 min) |
+| Precios de bonos, LECAPs y BONCAPs (CI y 24hs) | BYMA, datos públicos (demora aprox. 20 min). Si BYMA no responde, data912 (solo 24hs) |
 | Flujos de fondos de bonos en USD | A3 Mercados; para los bonos que no publica, se generan a partir de las condiciones de emisión |
 | Condiciones de LECAPs (emisión, TEM) y bonos nuevos | Fichas técnicas de BYMA |
+| Dólar mayorista (UST/ART, contado y 24hs) | A3 Mercados, rueda FOREX |
+| Caución y REPO a 1 día | A3 Mercados |
+| Dólar minorista, banda cambiaria y TAMAR | BCRA, API de Estadísticas Monetarias v4.0 |
 | Tasa del Tesoro de EE.UU. a 10 años | FRED (Reserva Federal de St. Louis), serie DGS10 |
 | Riesgo país | ArgentinaDatos (EMBI, dato diario) |
+
+Si una fuente falla, el resto de la planilla se actualiza igual y ese dato conserva su último valor válido.
 
 ### Metodología
 
@@ -39,6 +45,8 @@ Un activador corre la actualización cada 15 minutos en días hábiles, de 11 a 
 - **Escenarios de riesgo país**: cada bono parte de su TIR actual y se desplaza lo mismo que cambia el riesgo país (desplazamiento paralelo). Supone que la forma de la curva, el spread de ley y la tasa de EE.UU. no cambian.
 - **Valor final de LECAPs**: 100 × (1 + TEM)^n, con n = meses enteros desde la emisión + días restantes / 30.
 - **Dólar breakeven**: MEP × (1 + rendimiento), con MEP = AL30 / AL30D.
+- **Dólares financieros**: MEP = AL30 / AL30D y CCL = GD30 / GD30C (el GD30 en cable es más líquido que el AL30C). Brecha = MEP / mayorista − 1; canje = CCL / MEP − 1.
+- **Pase mayorista a 1 día**: tasa directa = dólar 24hs / dólar contado − 1; TNA = directa × 365 / días entre liquidaciones. Durante la rueda usa el último operado de cada plazo; después del cierre de FOREX usa el VWAP del día, para que las dos puntas sean comparables.
 - **Altas y bajas automáticas** (carry trade): las letras que vencen salen solas; las LECAPs y BONCAPs nuevas se detectan en BYMA y se dan de alta desde su ficha técnica.
 
 ## Instalación (para replicarlo)

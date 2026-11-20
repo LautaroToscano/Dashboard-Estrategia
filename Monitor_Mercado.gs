@@ -1,9 +1,10 @@
 /******************************************************************************
- * MONITOR DE MERCADO — Soberanos USD · LECAPs/BONCAPs · Carry trade
+ * MONITOR DE MERCADO — Inicio · Soberanos USD · Riesgo País · Carry trade
  *
  * Fuentes:
- *   - BYMA  (open.bymadata.com.ar)  → precios: public-bonds (bonos/BONCAPs) y lebacs (LECAPs)
- *   - A3    (api.marketdata.mae.com.ar) → flujos de fondos USD (validación / fuente)
+ *   - BYMA  (open.bymadata.com.ar)  → precios (public-bonds, lebacs)
+ *   - A3    (api.marketdata.mae.com.ar) → flujos USD, dólar mayorista, caución y REPO
+ *   - BCRA  (api.bcra.gob.ar v4.0)   → dólar minorista, bandas cambiarias, TAMAR
  *   - FRED  (DGS10 csv)              → UST 10 años
  *   - ArgentinaDatos                  → riesgo país (si falla, se carga a mano en Config)
  *
@@ -14,13 +15,16 @@
  *
  * Uso:
  *   1. configurarInicial()   → crea Config, Feriados, Lecaps_VF y Flujos (una sola vez)
- *   2. actualizar()          → trae precios y arma Soberanos, Lecaps y Carry
+ *   2. actualizar()          → trae precios y arma Inicio, Soberanos, Riesgo País y Carry
  *   3. instalarTrigger()     → actualiza cada 15 min en horario de mercado
  ******************************************************************************/
 
 const TZ = 'America/Argentina/Buenos_Aires';
 const BYMA_URL = 'https://open.bymadata.com.ar/vanoms-be-core/rest/api/bymadata/free/';
 const A3_URL = 'https://api.marketdata.mae.com.ar/api/';
+const BCRA_URL = 'https://api.bcra.gob.ar/estadisticas/v4.0/Monetarias/';
+let FUENTE_PRECIOS = 'BYMA';   // 'BYMA' o 'data912' (respaldo); lo fija actualizar() en cada corrida
+const CIERRE_FOREX = 1500;   // hora (HHmm) del cierre de la rueda FOREX de A3: desde ahí el pase usa VWAP
 
 const C = {
   header: '#0B2A5B', headerTxt: '#FFFFFF', sub: '#1F3F77',
@@ -291,8 +295,27 @@ function actualizar() {
   const liq = { '1': hoy, '2': proximoHabil_(hoy, feriados) };  // 1 = CI, 2 = 24hs
 
   // --- Fetch
-  const precios = traerPreciosByma_();
-  try { detectarNuevasLetras_(precios, hoy); } catch (e) { Logger.log('Alta automática de letras: ' + e); }
+  // Si BYMA no responde, no se corta todo: se actualiza igual la hoja Inicio con A3, BCRA,
+  // FRED y riesgo país, y las hojas que dependen de precios de BYMA quedan como estaban.
+  // Precios: BYMA; si no responde, data912 (solo 24hs). Si fallan los dos, se actualiza solo Inicio.
+  let precios = {}, bymaCaido = false;
+  FUENTE_PRECIOS = 'BYMA';
+  // Si BYMA falló hace menos de 30 min no se reintenta (cada intento fallido tarda ~3 min).
+  const cache = CacheService.getScriptCache();
+  try {
+    if (cache.get('byma_caido')) throw new Error('Address unavailable (BYMA caído en los últimos 30 min)');
+    precios = traerPreciosByma_();
+  }
+  catch (e) {
+    if (!esErrorTransitorio_(e)) throw e;
+    cache.put('byma_caido', '1', 1800);
+    console.warn('BYMA no responde, se prueba data912. ' + e);
+    try { precios = traerPreciosData912_(); FUENTE_PRECIOS = 'data912'; }
+    catch (e2) { bymaCaido = true; console.warn('data912 tampoco responde: se actualiza solo Inicio. ' + e2); }
+  }
+  if (!bymaCaido && FUENTE_PRECIOS === 'BYMA') {      // el alta usa las fichas técnicas de BYMA
+    try { detectarNuevasLetras_(precios, hoy); } catch (e) { Logger.log('Alta automática de letras: ' + e); }
+  }
   const ust = traerUST10y_();
   const rp = traerRiesgoPais_();
   if (ust !== null) setConfig_('UST 10y (%)', ust);
@@ -301,7 +324,22 @@ function actualizar() {
 
   const p = (sym, st) => precios[sym + '|' + st] || null;
   const al30 = p('AL30', '2') || p('AL30', '1'), al30d = p('AL30D', '2') || p('AL30D', '1');
-  if (!al30 || !al30d) throw new Error('No hay precio de AL30/AL30D para calcular el MEP.');
+  const dow = Number(Utilities.formatDate(new Date(), TZ, 'u'));
+  if (bymaCaido && dow <= 5 && !feriados.has(hoy)) {
+    const ctxIni = { cfg: cfg2, hoy: hoy, liq: liq, p: p,
+      ust: Number(cfg2['UST 10y (%)']), rp: Number(cfg2['Riesgo país (pbs)']) };
+    hojaInicio_(ss, ctxIni, conservarUltimos_(traerDatosInicio_(ctxIni), hoy));
+    configurarRecalculo_(ss);
+    setConfig_('Última actualización', Utilities.formatDate(new Date(), TZ, 'dd/MM/yyyy HH:mm'));
+    SpreadsheetApp.flush();
+    return;
+  }
+  if (!al30 || !al30d) {
+    // Fuera de la rueda (fines de semana, feriados, antes de la apertura) BYMA puede no devolver
+    // precios. No es un error: se dejan las hojas como estaban, con los datos del último cierre.
+    console.warn('BYMA sin precios (mercado cerrado): se mantienen los datos anteriores.');
+    return;
+  }
   const mep = al30.precio / al30d.precio;
   setConfig_('Dólar MEP', mep);
 
@@ -314,6 +352,7 @@ function actualizar() {
   // --- Escritura
   const viejaLecaps = ss.getSheetByName('Lecaps');
   if (viejaLecaps) ss.deleteSheet(viejaLecaps);                 // la hoja Lecaps ya no se usa
+  hojaInicio_(ss, ctx, conservarUltimos_(traerDatosInicio_(ctx), ctx.hoy));
   hojaRiesgoPais_(ss, ctx);
   hojaSoberanos_(ss, ctx);
   hojaCarry_(ss, ctx);
@@ -321,6 +360,7 @@ function actualizar() {
 
   configurarRecalculo_(ss);
   setConfig_('Última actualización', Utilities.formatDate(new Date(), TZ, 'dd/MM/yyyy HH:mm'));
+  SpreadsheetApp.flush();   // escribe todo acá adentro: si Google falla al guardar, el error lo atrapa actualizarProgramado
 }
 
 function actualizarProgramado() {
@@ -329,7 +369,14 @@ function actualizarProgramado() {
   const hhmm = Number(Utilities.formatDate(now, TZ, 'HHmm'));
   if (dow > 5 || hhmm < 1100 || hhmm > 1800) return;     // 11:00–18:00
   if (leerFeriados_().has(hoyISO_())) return;
-  actualizar();
+  try {
+    actualizar();
+  } catch (e) {
+    // Corte momentáneo (BYMA o Google): la planilla queda con los datos anteriores y la próxima
+    // corrida, en 15 min, la actualiza. Solo se registra; no dispara el mail de error.
+    if (esErrorTransitorio_(e)) { console.warn('Corrida salteada por error transitorio: ' + e); return; }
+    throw e;
+  }
 }
 
 function instalarTrigger() {
@@ -342,13 +389,50 @@ function instalarTrigger() {
 /* =============================================================================
  * 2. FETCH
  * ========================================================================== */
+/** POST a BYMA con hasta 3 intentos (espera 3 s y 8 s) ante cortes de red o errores 5xx. */
 function fetchByma_(endpoint, body) {
-  const r = UrlFetchApp.fetch(BYMA_URL + endpoint, {
-    method: 'post', contentType: 'application/json', payload: JSON.stringify(body),
-    muteHttpExceptions: true, validateHttpsCertificates: false
+  const esperas = [3000, 8000];
+  for (let i = 0; ; i++) {
+    try {
+      const r = UrlFetchApp.fetch(BYMA_URL + endpoint, {
+        method: 'post', contentType: 'application/json', payload: JSON.stringify(body),
+        muteHttpExceptions: true, validateHttpsCertificates: false
+      });
+      const code = r.getResponseCode();
+      if (code === 200) return r.getContentText();
+      if (code < 500 || i >= esperas.length) throw new Error('BYMA ' + endpoint + ' HTTP ' + code);
+    } catch (e) {
+      if (i >= esperas.length || /HTTP [1-4]\d\d/.test(String(e))) throw e;
+    }
+    Utilities.sleep(esperas[i]);
+  }
+}
+
+/**
+ * Respaldo de precios cuando BYMA no responde: data912 (bonos y letras, liquidación 24hs).
+ * Devuelve el mismo formato que traerPreciosByma_ con settlementType '2'. Precio = último (c),
+ * variación = pct_change / 100.
+ */
+function traerPreciosData912_() {
+  const out = {};
+  ['arg_bonds', 'arg_notes'].forEach(ep => {
+    const r = UrlFetchApp.fetch('https://data912.com/live/' + ep, { muteHttpExceptions: true });
+    if (r.getResponseCode() !== 200) throw new Error('data912 ' + ep + ' HTTP ' + r.getResponseCode());
+    JSON.parse(r.getContentText()).forEach(x => {
+      const c = Number(x.c) || 0;
+      if (!x.symbol || !(c > 0)) return;
+      out[String(x.symbol).trim() + '|2'] = { precio: c, var: (Number(x.pct_change) || 0) / 100, stale: false };
+    });
   });
-  if (r.getResponseCode() !== 200) throw new Error('BYMA ' + endpoint + ' HTTP ' + r.getResponseCode());
-  return r.getContentText();
+  if (!out['AL30|2'] || !out['AL30D|2']) throw new Error('data912 sin AL30/AL30D');
+  return out;
+}
+
+/** Errores de red o de servidor que se resuelven solos en la corrida siguiente. */
+function esErrorTransitorio_(e) {
+  // Incluye los mensajes en inglés (corridas del activador) y en español (corridas a mano,
+  // que salen en el idioma de la cuenta).
+  return /Address unavailable|Dirección no disponible|unavailable|no disponible|server error|error (del|de|en el) servidor|timed out|Timeout|tiempo de espera|DNS|HTTP 5\d\d|Service invoked too many times|demasiadas veces/i.test(String(e));
 }
 
 /** Devuelve {'SIMBOLO|settlementType': {precio, var, stale}} de public-bonds + lebacs. */
@@ -371,6 +455,209 @@ function traerPreciosByma_() {
     Utilities.sleep(300);
   });
   return out;
+}
+
+/**
+ * Datos de la hoja Inicio. Cada fuente va en su propio try: si una falla, ese dato queda vacío
+ * y el resto se muestra igual.
+ */
+function traerDatosInicio_(ctx) {
+  const d = {};
+  const p = ctx.p, st = ['2', '1'];
+  const px = sym => p(sym, st[0]) || p(sym, st[1]);
+
+  // MEP con el AL30 (pesos / dólar MEP). CCL con el GD30 (pesos / dólar cable): el AL30C opera
+  // poco en cable y su último precio puede quedar viejo, lo que distorsiona el canje.
+  const ars = px('AL30'), mep = px('AL30D');
+  const gdArs = px('GD30'), gdCcl = px('GD30C');
+  if (ars && mep) { d.mep = ars.precio / mep.precio; d.mepVar = (1 + ars.var) / (1 + mep.var) - 1; }
+  if (gdArs && gdCcl) { d.ccl = gdArs.precio / gdCcl.precio; d.cclVar = (1 + gdArs.var) / (1 + gdCcl.var) - 1; }
+
+  // Mayorista: A3 FOREX, dólar transferencia (UST$T). Se toma la rueda con más monto.
+  try {
+    const r = UrlFetchApp.fetch(A3_URL + 'mercado/datos/FOR', { muteHttpExceptions: true });
+    if (r.getResponseCode() === 200) {
+      const usd = JSON.parse(r.getContentText())
+        .filter(x => /^UST\$T/.test(String(x.ticker).trim()) && Number(x.ultimo) > 0);
+      // Contado (CI, plazo 000) y 24hs (plazo 001): si hay más de un registro por plazo, el de más monto.
+      const pick = pl => usd.filter(x => String(x.plazo).trim() === pl)
+        .sort((a, b) => (Number(b.monto) || 0) - (Number(a.monto) || 0))[0];
+      // Variación = precio actual / último cierre del mismo plazo − 1. A3 no completa "variacion":
+      // el cierre sale de cierreAnterior o, si viene vacío, del histórico de FOREX.
+      const precio = x => {
+        if (!x) return null;
+        const ult = Number(x.ultimo);
+        const cierre = Number(x.cierreAnterior) > 0 ? Number(x.cierreAnterior)
+          : cierreForexA3_(String(x.ticker).trim(), String(x.plazo).trim(), ctx.hoy);
+        // VWAP del día hasta ahora = monto en pesos / cantidad en dólares. Se descarta si da algo
+        // lejos del último operado (más de 3%), por si A3 cambia unidades.
+        const mto = Number(x.monto) || 0, cant = Number(x.cantidad) || 0;
+        const vwap = (mto > 0 && cant > 0 && Math.abs(mto / cant / ult - 1) < 0.03) ? mto / cant : null;
+        return { precio: ult, var: cierre > 0 ? ult / cierre - 1 : null, vwap: vwap };
+      };
+      d.mayCI = precio(pick('000'));
+      d.may24 = precio(pick('001'));
+      // Referencia para brecha y distancia al techo: contado; si no operó, 24hs.
+      d.mayorista = (d.mayCI || d.may24 || {}).precio || null;
+
+      // Pase a 1 día implícito: comprar dólar mayorista CI y venderlo a 24hs.
+      // Tasa directa = 24hs / CI − 1, por los días entre ambas liquidaciones (1, o 3 un viernes, o
+      // más con feriados). TNA = directa × 365 / días.
+      //  - Durante la rueda FOREX: con el último operado de cada punta.
+      //  - Después del cierre (CIERRE_FOREX): con el VWAP del día de cada punta, porque los últimos
+      //    operados pueden ser de horarios distintos y dar un pase sin sentido (hasta negativo).
+      //    El VWAP sale del panel del día o, si A3 ya lo vació, del histórico de FOREX de hoy.
+      const dias = diaNum_(ctx.liq['2']) - diaNum_(ctx.hoy);
+      const hhmm = Number(Utilities.formatDate(new Date(), TZ, 'HHmm'));
+      if (dias > 0 && hhmm < CIERRE_FOREX) {
+        if (d.mayCI && d.may24) {
+          const directa = d.may24.precio / d.mayCI.precio - 1;
+          d.pase = { directa: directa, dias: dias, tna: directa * 365 / dias, metodo: 'último operado' };
+        }
+      } else if (dias > 0) {
+        let vCI = d.mayCI && d.mayCI.vwap, v24 = d.may24 && d.may24.vwap;
+        if (!vCI || !v24) {
+          const h = vwapForexHoyA3_(ctx.hoy);
+          vCI = vCI || h['000']; v24 = v24 || h['001'];
+        }
+        if (vCI && v24) {
+          const directa = v24 / vCI - 1;
+          d.pase = { directa: directa, dias: dias, tna: directa * 365 / dias, metodo: 'VWAP del día' };
+        }
+      }
+    }
+  } catch (e) { Logger.log('A3 FOREX: ' + e); }
+
+  // BCRA: minorista (4), banda inferior (1187), banda superior (1188), TAMAR privados TNA (44).
+  const bcra = id => {
+    try {
+      const desde = Utilities.formatDate(new Date(Date.now() - 20 * 864e5), TZ, 'yyyy-MM-dd');
+      const r = UrlFetchApp.fetch(BCRA_URL + id + '?Desde=' + desde + '&Hasta=' + ctx.hoy,
+        { muteHttpExceptions: true, validateHttpsCertificates: false });
+      if (r.getResponseCode() !== 200) return null;
+      const det = ((JSON.parse(r.getContentText()).results || [])[0] || {}).detalle || [];
+      const ok = det.filter(x => String(x.fecha).slice(0, 10) <= ctx.hoy && Number(x.valor) > 0)
+        .sort((a, b) => a.fecha < b.fecha ? 1 : -1)[0];
+      return ok ? { valor: Number(ok.valor), fecha: String(ok.fecha).slice(0, 10) } : null;
+    } catch (e) { Logger.log('BCRA ' + id + ': ' + e); return null; }
+  };
+  d.minorista = bcra(4);
+  d.bandaPiso = bcra(1187);
+  d.bandaTecho = bcra(1188);
+  d.tamar = bcra(44);
+
+  // Caución en pesos a 1 día (A3, CAARS): tasa promedio ponderada por monto del día (VWAP), del
+  // histórico de A3. Se toma el día más reciente publicado (hoy si ya está, si no el anterior).
+  try {
+    const desde = Utilities.formatDate(new Date(Date.now() - 10 * 864e5), TZ, 'yyyy-MM-dd');
+    const q = encodeURIComponent(JSON.stringify({ fechaDesde: desde, fechaHasta: ctx.hoy }));
+    const r = UrlFetchApp.fetch(A3_URL + 'mercado/titulo/historicocauciones?oTitulo=' + q, { muteHttpExceptions: true });
+    if (r.getResponseCode() === 200) {
+      const dias = JSON.parse(r.getContentText()).filter(x => (x.details || []).length)
+        .sort((a, b) => a.fecha < b.fecha ? 1 : -1);
+      for (const dia of dias) {
+        const c = dia.details.find(x => /^CAARS/.test(String(x.ticker).trim()) && String(x.plazo).trim() === '001' &&
+          (Number(x.tasaPP) > 0 || Number(x.ultimaTasa) > 0));
+        if (c) {
+          d.caucion = { pp: Number(c.tasaPP) > 0 ? Number(c.tasaPP) / 100 : null,
+                        ultima: Number(c.ultimaTasa) > 0 ? Number(c.ultimaTasa) / 100 : null,
+                        fecha: String(dia.fecha).slice(0, 10) };
+          break;
+        }
+      }
+    }
+  } catch (e) { Logger.log('A3 cauciones: ' + e); }
+
+  // REPO a 1 día (A3, rueda REPO en pesos). A3 lo publica en su histórico: se toma el día más
+  // reciente disponible (el de hoy si ya está, si no el cierre anterior).
+  try {
+    const desde = Utilities.formatDate(new Date(Date.now() - 10 * 864e5), TZ, 'yyyy-MM-dd');
+    const q = encodeURIComponent(JSON.stringify({ fechaDesde: desde, fechaHasta: ctx.hoy }));
+    const r = UrlFetchApp.fetch(A3_URL + 'mercado/titulo/historicorepo?oTitulo=' + q, { muteHttpExceptions: true });
+    if (r.getResponseCode() === 200) {
+      const dias = JSON.parse(r.getContentText()).filter(x => (x.details || []).length)
+        .sort((a, b) => a.fecha < b.fecha ? 1 : -1);
+      for (const dia of dias) {
+        const rp = dia.details.find(x => String(x.rueda).trim() === 'REPO' && String(x.moneda).trim() === '$' &&
+          String(x.plazo).trim() === '001' && (Number(x.ultimaTasa) > 0 || Number(x.tasaPP) > 0));
+        if (rp) {
+          d.repo = { pp: Number(rp.tasaPP) > 0 ? Number(rp.tasaPP) / 100 : null,
+                     ultima: Number(rp.ultimaTasa) > 0 ? Number(rp.ultimaTasa) / 100 : null,
+                     fecha: String(dia.fecha).slice(0, 10) };
+          break;
+        }
+      }
+    }
+  } catch (e) { Logger.log('A3 REPO: ' + e); }
+
+  return d;
+}
+
+/**
+ * Al cierre A3 vacía sus paneles: el dólar a 24hs o el contado pueden venir sin precio, y el
+ * histórico de caución/REPO puede devolver el día anterior. Para no pisar un dato bueno con uno
+ * vacío o más viejo, se guarda el último valor válido de cada dato y se reusa:
+ *   - dólar contado, 24hs y pase: si hoy ya se tuvo un valor y ahora viene vacío.
+ *   - caución y REPO: si el guardado es de una fecha más reciente que el que llegó.
+ */
+function conservarUltimos_(d, hoy) {
+  const props = PropertiesService.getScriptProperties();
+  let prev = {};
+  try { prev = JSON.parse(props.getProperty('inicio_ultimos') || '{}'); } catch (e) { prev = {}; }
+  ['mayCI', 'may24', 'pase'].forEach(k => {
+    if (d[k]) d[k].dia = hoy;
+    else if (prev[k] && prev[k].dia === hoy) d[k] = prev[k];
+  });
+  ['caucion', 'repo'].forEach(k => {
+    if (prev[k] && (!d[k] || prev[k].fecha > d[k].fecha)) d[k] = prev[k];
+  });
+  // MEP y CCL (BYMA): si no llegan (BYMA caído), se muestra el último valor conocido con su fecha.
+  [['mep', 'mepVar'], ['ccl', 'cclVar']].forEach(([k, kv]) => {
+    if (d[k]) d[k + 'Guardado'] = { v: d[k], var: d[kv], fecha: hoy };
+    else if (prev[k + 'Guardado']) { d[k] = prev[k + 'Guardado'].v; d[kv] = null; d[k + 'Viejo'] = prev[k + 'Guardado'].fecha; d[k + 'Guardado'] = prev[k + 'Guardado']; }
+  });
+  d.mayorista = (d.mayCI || d.may24 || {}).precio || d.mayorista || null;
+  try {
+    props.setProperty('inicio_ultimos', JSON.stringify({ mayCI: d.mayCI, may24: d.may24, pase: d.pase, caucion: d.caucion, repo: d.repo,
+      mepGuardado: d.mepGuardado, cclGuardado: d.cclGuardado }));
+  } catch (e) { Logger.log('Guardar últimos: ' + e); }
+  return d;
+}
+
+/** VWAP de hoy del UST$T por plazo ('000', '001') desde el histórico de FOREX de A3 (monto / volumen). */
+function vwapForexHoyA3_(hoy) {
+  const out = {};
+  try {
+    const q = encodeURIComponent(JSON.stringify({ fechaDesde: hoy, fechaHasta: hoy }));
+    const r = UrlFetchApp.fetch(A3_URL + 'mercado/titulo/historicoforex?oTitulo=' + q, { muteHttpExceptions: true });
+    if (r.getResponseCode() !== 200) return out;
+    JSON.parse(r.getContentText()).filter(x => String(x.fecha).slice(0, 10) === hoy).forEach(dia => {
+      (dia.details || []).filter(y => /^UST\$T/.test(String(y.ticker).trim())).forEach(y => {
+        const pl = String(y.plazo).trim(), mto = Number(y.monto) || 0, vol = Number(y.volumen) || 0;
+        const ult = Number(y.ultimo) || Number(y.precioCierre) || 0;
+        if (mto > 0 && vol > 0 && (!ult || Math.abs(mto / vol / ult - 1) < 0.03)) out[pl] = mto / vol;
+      });
+    });
+  } catch (e) { Logger.log('A3 VWAP FOREX: ' + e); }
+  return out;
+}
+
+/** Último precio de cierre de un ticker FOREX de A3 (mismo plazo), de un día anterior a hoy. */
+function cierreForexA3_(ticker, plazo, hoy) {
+  try {
+    const desde = Utilities.formatDate(new Date(Date.now() - 10 * 864e5), TZ, 'yyyy-MM-dd');
+    const q = encodeURIComponent(JSON.stringify({ fechaDesde: desde, fechaHasta: hoy }));
+    const r = UrlFetchApp.fetch(A3_URL + 'mercado/titulo/historicoforex?oTitulo=' + q, { muteHttpExceptions: true });
+    if (r.getResponseCode() !== 200) return null;
+    const dias = JSON.parse(r.getContentText()).filter(x => String(x.fecha).slice(0, 10) < hoy)
+      .sort((a, b) => a.fecha < b.fecha ? 1 : -1);
+    for (const dia of dias) {
+      const x = (dia.details || []).find(y => String(y.ticker).trim() === ticker && String(y.plazo).trim() === plazo);
+      const c = x ? (Number(x.precioCierre) || Number(x.ultimo) || 0) : 0;
+      if (c > 0) return c;
+    }
+  } catch (e) { Logger.log('A3 cierre FOREX: ' + e); }
+  return null;
 }
 
 /** {TICKER: [{fecha, renta, amort, total}]} desde A3 (letra H = hard dollar). */
@@ -497,6 +784,79 @@ function escenariosRP_(ctx) {
 /* =============================================================================
  * 4. ESCRITURA
  * ========================================================================== */
+/** Hoja "Inicio": resumen de dólar, banda cambiaria, tasas en pesos y riesgo. */
+function hojaInicio_(ss, ctx, d) {
+  let sh = ss.getSheetByName('Inicio');
+  if (!sh) { sh = ss.insertSheet('Inicio', 0); }
+  sh.getRange(1, 1, 60, 8).breakApart().clear(); sh.clearConditionalFormatRules();
+
+  const v = x => (x === undefined || x === null || isNaN(x)) ? '' : x;
+  const val = o => o ? o.valor : null;
+  const fBCRA = o => o ? 'BCRA · ' + fmt_(o.fecha) : 'BCRA';
+  const brecha = d.mep && d.mayorista ? d.mep / d.mayorista - 1 : null;
+  const canje = d.ccl && d.mep ? d.ccl / d.mep - 1 : null;
+  const aTecho = d.mayorista && d.bandaTecho ? d.mayorista / d.bandaTecho.valor - 1 : null;
+  const faltaPase = !d.mayCI && !d.may24 ? 'A3 · sin operaciones hoy' : (!d.mayCI ? 'A3 · sin contado hoy' : 'A3 · sin 24hs hoy');
+
+  // [concepto, valor, var. día, fuente, formato]
+  const bloques = [
+    ['DÓLAR', [
+      ['Oficial mayorista · contado (CI)', d.mayCI ? d.mayCI.precio : null, d.mayCI ? d.mayCI.var : null, d.mayCI ? 'A3 · UST/ART' : 'A3 · sin contado hoy', '$ #,##0.00'],
+      ['Oficial mayorista · 24hs', d.may24 ? d.may24.precio : null, d.may24 ? d.may24.var : null, d.may24 ? 'A3 · UST/ART' : 'A3 · sin 24hs hoy', '$ #,##0.00'],
+      ['Oficial minorista', val(d.minorista), null, fBCRA(d.minorista), '$ #,##0.00'],
+      ['Dólar MEP', d.mep, d.mepVar, d.mepViejo ? 'Último dato · ' + fmt_(d.mepViejo) : FUENTE_PRECIOS + ' · AL30', '$ #,##0.00'],
+      ['Dólar CCL', d.ccl, d.cclVar, d.cclViejo ? 'Último dato · ' + fmt_(d.cclViejo) : FUENTE_PRECIOS + ' · GD30', '$ #,##0.00'],
+      ['Brecha MEP vs. oficial', brecha, null, d.mepViejo ? 'Calculado · MEP del ' + fmt_(d.mepViejo) : 'Calculado' + (d.mayCI ? ' (contado)' : ' (24hs)'), '0.00%'],
+      ['Canje CCL vs. MEP', canje, null, d.mepViejo || d.cclViejo ? 'Calculado · dato del ' + fmt_(d.mepViejo || d.cclViejo) : 'Calculado', '0.00%']
+    ]],
+    ['BANDA CAMBIARIA', [
+      ['Piso', val(d.bandaPiso), null, fBCRA(d.bandaPiso), '$ #,##0.00'],
+      ['Techo', val(d.bandaTecho), null, fBCRA(d.bandaTecho), '$ #,##0.00'],
+      ['Oficial vs. techo', aTecho, null, 'Calculado' + (d.mayCI ? ' (contado)' : ' (24hs)'), '0.00%']
+    ]],
+    ['TASAS EN PESOS', [
+      ['Caución 1 día · última tasa (TNA)', d.caucion ? d.caucion.ultima : null, null, d.caucion ? 'A3 · ' + fmt_(d.caucion.fecha) : 'A3', '0.00%'],
+      ['Caución 1 día · promedio ponderado (TNA)', d.caucion ? d.caucion.pp : null, null, d.caucion ? 'A3 · ' + fmt_(d.caucion.fecha) : 'A3', '0.00%'],
+      ['Pase mayorista CI a 24hs' + (d.pase ? ' (' + d.pase.dias + (d.pase.dias === 1 ? ' día' : ' días') + ')' : '') + ' · directa', d.pase ? d.pase.directa : null, null, d.pase ? 'A3 · ' + (d.pase.metodo || 'calculado') : faltaPase, '0.000%'],
+      ['Pase mayorista CI a 24hs (TNA)', d.pase ? d.pase.tna : null, null, d.pase ? 'A3 · ' + (d.pase.metodo || 'calculado') : faltaPase, '0.00%'],
+      ['REPO 1 día · última tasa (TNA)', d.repo ? d.repo.ultima : null, null, d.repo ? 'A3 · ' + fmt_(d.repo.fecha) : 'A3', '0.00%'],
+      ['REPO 1 día · promedio ponderado (TNA)', d.repo ? d.repo.pp : null, null, d.repo ? 'A3 · ' + fmt_(d.repo.fecha) : 'A3', '0.00%'],
+      ['TAMAR bancos privados (TNA)', d.tamar ? d.tamar.valor / 100 : null, null, fBCRA(d.tamar), '0.00%']
+    ]],
+    ['RIESGO', [
+      ['Riesgo país', ctx.rp > 0 ? ctx.rp : null, null, 'ArgentinaDatos', '0 "pbs"'],
+      ['Tasa 10 años EE.UU.', ctx.ust > 0 ? ctx.ust / 100 : null, null, 'FRED', '0.00%']
+    ]]
+  ];
+
+  let r = 1;
+  bloques.forEach(b => {
+    sh.getRange(r, 1, 1, 4).merge().setValue(b[0]);
+    estiloHeader_(sh.getRange(r, 1, 1, 4));
+    sh.getRange(r + 1, 1, 1, 4).setValues([['Concepto', 'Valor', 'Var. día', 'Fuente']]);
+    estiloHeader_(sh.getRange(r + 1, 1, 1, 4), C.sub);
+    b[1].forEach((f, i) => {
+      const row = r + 2 + i;
+      sh.getRange(row, 1, 1, 4).setValues([[f[0], v(f[1]), f[2] === null || f[2] === undefined ? '' : f[2], f[3]]]);
+      sh.getRange(row, 2).setNumberFormat(f[4]).setFontWeight('bold');
+      sh.getRange(row, 3).setNumberFormat('+0.00%;-0.00%;0.00%');
+    });
+    const n = b[1].length;
+    sh.getRange(r + 2, 2, n, 3).setHorizontalAlignment('center');
+    const varRg = sh.getRange(r + 2, 3, n, 1);
+    sh.setConditionalFormatRules(sh.getConditionalFormatRules().concat([
+      SpreadsheetApp.newConditionalFormatRule().whenNumberGreaterThan(0).setFontColor('#1E8E3E').setRanges([varRg]).build(),
+      SpreadsheetApp.newConditionalFormatRule().whenNumberLessThan(0).setFontColor('#D93025').setRanges([varRg]).build()
+    ]));
+    bordes_(sh.getRange(r, 1, n + 2, 4));
+    r += n + 3;
+  });
+
+  sh.setColumnWidth(1, 220); sh.setColumnWidth(2, 120); sh.setColumnWidth(3, 90); sh.setColumnWidth(4, 150);
+  sh.setColumnWidth(6, 110);
+  bloqueEstado_(sh, 1, 6);
+}
+
 /**
  * Hoja "Riesgo País": tablas GD (ley NY) y AL (ley AR) con escenarios de riesgo país,
  * a los próximos dos cierres de semestre (30/06 y 31/12). Un bloque por fecha, uno debajo del otro.
@@ -656,33 +1016,14 @@ function hojaCarry_(ss, ctx) {
   sh.setColumnWidth(head.length + 2, 110);
   bloqueEstado_(sh, 1, head.length + 2);
 
-  // --- Datos del gráfico: X=Vencimiento, Fx BE, MEP hoy  (columnas V:X)
-  sh.getRange(1, 22, 41, 3).clearContent();
-  sh.getRange(1, 22, 1, 3).setValues([['Vencimiento', 'Fx BE', 'MEP hoy']]);
-  if (rows.length) {
-    sh.getRange(2, 22, rows.length, 3).setValues(rows.map(x => [fecha_(x.venc), x.fxbe, ctx.mep]));
-    sh.getRange(2, 22, rows.length, 1).setNumberFormat('dd/mm/yyyy');
-    sh.getRange(2, 23, rows.length, 2).setNumberFormat('$ #,##0.00');
-  }
-  if (!sh.getCharts().length) {
-    const ch = sh.newChart().setChartType(Charts.ChartType.LINE)
-      .addRange(sh.getRange('V1:X41')).setNumHeaders(1)
-      .setPosition(rows.length + 8, 1, 0, 0)
-      .setOption('title', 'Carry trade — Dólar breakeven por vencimiento')
-      .setOption('pointSize', 6)
-      .setOption('vAxis', { format: '$ #,##0' })
-      .setOption('series', { 1: { lineDashStyle: [4, 4] } })
-      .setOption('width', 900).setOption('height', 380)
-      .build();
-    sh.insertChart(ch);
-  }
+  sh.getCharts().forEach(c => sh.removeChart(c));          // el gráfico de carry ya no se usa
 }
 
 function hojaPrecios_(ss, ctx) {
   const sh = hoja_(ss, 'Precios');
   const tks = []
     .concat(lista_(ctx.cfg['Tickers GD']), lista_(ctx.cfg['Tickers AL']), lista_(ctx.cfg['Tickers matriz'])).map(t => t + 'D')
-    .concat(['AL30', 'AL30D'], ctx.lecaps.map(l => l.ticker));
+    .concat(['AL30', 'AL30D', 'AL30C', 'GD30', 'GD30C'], ctx.lecaps.map(l => l.ticker));
   const uniq = tks.filter((t, i) => tks.indexOf(t) === i);
   const out = [['Símbolo', 'Liquidación', 'Precio', 'Variación', 'Estado']];
   uniq.forEach(t => ['1', '2'].forEach(st => {
@@ -782,7 +1123,7 @@ function configurarRecalculo_(ss) {
  * sin feriados de la hoja Feriados).
  */
 function bloqueEstado_(sh, row, col) {
-  sh.getRange(row, col, 2, 2).setValues([['Fuente', 'BYMA · demora 20 min'], ['Mercado', '']]);
+  sh.getRange(row, col, 2, 2).setValues([['Fuente', FUENTE_PRECIOS === 'BYMA' ? 'BYMA · demora 20 min' : 'data912'], ['Mercado', '']]);
   const cel = sh.getRange(row + 1, col + 1);
   cel.setFormula('=IF(AND(WEEKDAY(NOW(),2)<=5,SUMPRODUCT(--(INT(Feriados!A2:A300)=INT(NOW())))=0,' +
     'MOD(NOW(),1)>=TIME(11,0,0),MOD(NOW(),1)<TIME(17,0,0)),"Mercado abierto","Mercado cerrado")');
