@@ -336,12 +336,12 @@ function actualizar() {
   // vuelve a aceptar a Google, el script vuelve solo a usarlo.
   const cache = CacheService.getScriptCache();
   try {
-    if (cache.get('byma_caido')) throw new Error('Address unavailable (BYMA sin respuesta en las últimas 3 h)');
+    if (cache.get('byma_caido')) throw new Error('Address unavailable (BYMA sin respuesta hace poco)');
     precios = traerPreciosByma_();
   }
   catch (e) {
     if (!esErrorTransitorio_(e)) throw e;
-    cache.put('byma_caido', '1', 10800);
+    cache.put('byma_caido', '1', proxyByma_() ? 1800 : 10800);   // por el puente, el reintento es rápido
     console.warn('BYMA no responde, se prueba data912. ' + e);
     try { precios = traerPreciosData912_(); FUENTE_PRECIOS = 'data912'; }
     catch (e2) { bymaCaido = true; console.warn('data912 tampoco responde: se actualiza solo Inicio. ' + e2); }
@@ -425,6 +425,8 @@ function instalarTrigger() {
  * ========================================================================== */
 /** POST a BYMA con hasta 3 intentos (espera 3 s y 8 s) ante cortes de red o errores 5xx. */
 function fetchByma_(endpoint, body) {
+  const proxy = proxyByma_();
+  if (proxy) return fetchBymaProxy_(proxy, endpoint, body);
   const esperas = [3000, 8000];
   for (let i = 0; ; i++) {
     try {
@@ -442,6 +444,44 @@ function fetchByma_(endpoint, body) {
     }
     Utilities.sleep(esperas[i]);
   }
+}
+
+/**
+ * Puente a BYMA por Vercel (proyecto byma-proxy). BYMA no acepta conexiones desde los servidores
+ * de Google, pero sí desde Vercel. Se activa cargando en Propiedades del script:
+ *   PROXY_BYMA_URL   = https://<proyecto>.vercel.app/api/byma
+ *   PROXY_BYMA_TOKEN = el mismo valor que la variable TOKEN de Vercel (opcional)
+ * Sin PROXY_BYMA_URL, el script le pide a BYMA directo.
+ */
+function proxyByma_() {
+  const props = PropertiesService.getScriptProperties();
+  const url = String(props.getProperty('PROXY_BYMA_URL') || '').trim();
+  return url ? { url: url, token: String(props.getProperty('PROXY_BYMA_TOKEN') || '').trim() } : null;
+}
+
+/** Manual: prueba el puente a BYMA y borra la marca de falla, para que la próxima corrida lo use. */
+function probarPuenteByma() {
+  CacheService.getScriptCache().remove('byma_caido');
+  if (!proxyByma_()) { console.log('Falta cargar PROXY_BYMA_URL en Propiedades del script.'); return; }
+  ['public-bonds', 'lebacs'].forEach(ep => {
+    try {
+      const j = JSON.parse(fetchByma_(ep, { page_size: 5000 }));
+      const n = (Array.isArray(j) ? j : (j.data || [])).length;
+      console.log(ep + ': OK, ' + n + ' especies');
+    } catch (e) { console.log(ep + ': ' + e); }
+  });
+}
+
+function fetchBymaProxy_(proxy, endpoint, body) {
+  const q = endpoint === 'bnown/fichatecnica/especies/general'
+    ? 'ficha=' + encodeURIComponent(body.symbol) : 'panel=' + encodeURIComponent(endpoint);
+  const r = UrlFetchApp.fetch(proxy.url + '?' + q + (proxy.token ? '&token=' + encodeURIComponent(proxy.token) : ''),
+    { muteHttpExceptions: true });
+  const code = r.getResponseCode();
+  if (code === 200) return r.getContentText();
+  // Cualquier falla del puente (BYMA caído, token mal cargado) se trata como "no disponible":
+  // la planilla sigue con data912 y el motivo queda en el registro de ejecución.
+  throw new Error('Puente BYMA ' + endpoint + ' HTTP ' + code + ' (no disponible): ' + r.getContentText().slice(0, 200));
 }
 
 /**
