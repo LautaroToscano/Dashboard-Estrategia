@@ -23,6 +23,8 @@ const TZ = 'America/Argentina/Buenos_Aires';
 const BYMA_URL = 'https://open.bymadata.com.ar/vanoms-be-core/rest/api/bymadata/free/';
 const A3_URL = 'https://api.marketdata.mae.com.ar/api/';
 const BCRA_URL = 'https://api.bcra.gob.ar/estadisticas/v4.0/Monetarias/';
+// Puente a BYMA por Vercel (api/byma.js del repo). Vacío = se le pide a BYMA directo desde Google.
+const PROXY_BYMA_URL = '';
 let FUENTE_PRECIOS = 'BYMA';   // 'BYMA' o 'data912' (respaldo); lo fija actualizar() en cada corrida
 const CIERRE_FOREX = 1500;   // hora (HHmm) del cierre de la rueda FOREX de A3: desde ahí el pase usa VWAP
 
@@ -447,22 +449,21 @@ function fetchByma_(endpoint, body) {
 }
 
 /**
- * Puente a BYMA por Vercel (proyecto byma-proxy). BYMA no acepta conexiones desde los servidores
- * de Google, pero sí desde Vercel. Se activa cargando en Propiedades del script:
- *   PROXY_BYMA_URL   = https://<proyecto>.vercel.app/api/byma
- *   PROXY_BYMA_TOKEN = el mismo valor que la variable TOKEN de Vercel (opcional)
- * Sin PROXY_BYMA_URL, el script le pide a BYMA directo.
+ * Puente a BYMA por Vercel (api/byma.js de este mismo repo). BYMA no acepta conexiones desde los
+ * servidores de Google, pero sí desde Vercel. Se activa con la constante PROXY_BYMA_URL de arriba
+ * (o la propiedad del script del mismo nombre). PROXY_BYMA_TOKEN, opcional, en Propiedades del
+ * script si se define la variable TOKEN en Vercel.
  */
 function proxyByma_() {
   const props = PropertiesService.getScriptProperties();
-  const url = String(props.getProperty('PROXY_BYMA_URL') || '').trim();
+  const url = String(PROXY_BYMA_URL || props.getProperty('PROXY_BYMA_URL') || '').trim();
   return url ? { url: url, token: String(props.getProperty('PROXY_BYMA_TOKEN') || '').trim() } : null;
 }
 
 /** Manual: prueba el puente a BYMA y borra la marca de falla, para que la próxima corrida lo use. */
 function probarPuenteByma() {
   CacheService.getScriptCache().remove('byma_caido');
-  if (!proxyByma_()) { console.log('Falta cargar PROXY_BYMA_URL en Propiedades del script.'); return; }
+  if (!proxyByma_()) { console.log('Falta completar PROXY_BYMA_URL al principio del script.'); return; }
   ['public-bonds', 'lebacs'].forEach(ep => {
     try {
       const j = JSON.parse(fetchByma_(ep, { page_size: 5000 }));

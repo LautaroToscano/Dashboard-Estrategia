@@ -1,0 +1,6 @@
+{
+  "name": "dashboard-estrategia",
+  "private": true,
+  "description": "Solo para Vercel: publica api/byma.js, el puente entre la planilla y BYMA.",
+  "engines": { "node": ">=20" }
+}

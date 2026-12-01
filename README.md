@@ -38,6 +38,10 @@ Un activador corre la actualización cada 15 minutos en días hábiles, de 11 a 
 
 Si una fuente falla, el resto de la planilla se actualiza igual y ese dato conserva su último valor válido.
 
+### Puente a BYMA (Vercel)
+
+BYMA no acepta conexiones desde los servidores de Google Apps Script. Por eso el repo incluye una función de Vercel, [`api/byma.js`](api/byma.js), que le pide los datos a BYMA y los devuelve tal cual: solo los paneles `public-bonds` y `lebacs` y la ficha técnica de un ticker. El script la usa si la constante `PROXY_BYMA_URL` tiene la dirección de la función; si el puente falla, sigue con data912. `package.json`, `vercel.json` y `.vercelignore` existen solo para esa función.
+
 ### Metodología
 
 - **TIR**: efectiva anual, base ACT/365, sobre precio sucio y flujos por 100 VN original. Validada contra la TIR publicada por A3 (diferencia de 0–1 pb).
@@ -54,6 +58,7 @@ Si una fuente falla, el resto de la planilla se actualiza igual y ese dato conse
 1. Crear una planilla de Google Sheets → **Extensiones → Apps Script**.
 2. Pegar `Monitor_Mercado.gs` y reemplazar el manifiesto por `appsscript.json` (activa el servicio avanzado de Sheets).
 3. Ejecutar `configurarInicial()`, después `actualizar()` y por último `instalarTrigger()`.
+4. Opcional, para precios de BYMA: importar el repo en Vercel y poner la dirección `https://<proyecto>.vercel.app/api/byma` en `PROXY_BYMA_URL`.
 
 Los parámetros (escenarios de riesgo país, grilla de TIR, grilla de tipo de cambio, tickers) se editan en la hoja `Config`.
 
