@@ -338,12 +338,12 @@ function actualizar() {
   // vuelve a aceptar a Google, el script vuelve solo a usarlo.
   const cache = CacheService.getScriptCache();
   try {
-    if (cache.get('byma_caido')) throw new Error('Address unavailable (BYMA sin respuesta hace poco)');
+    if (cache.get(marcaBymaCaido_())) throw new Error('Address unavailable (BYMA sin respuesta hace poco)');
     precios = traerPreciosByma_();
   }
   catch (e) {
     if (!esErrorTransitorio_(e)) throw e;
-    cache.put('byma_caido', '1', proxyByma_() ? 1800 : 10800);   // por el puente, el reintento es rápido
+    cache.put(marcaBymaCaido_(), '1', proxyByma_() ? 900 : 10800);   // por el puente, el reintento es rápido
     console.warn('BYMA no responde, se prueba data912. ' + e);
     try { precios = traerPreciosData912_(); FUENTE_PRECIOS = 'data912'; }
     catch (e2) { bymaCaido = true; console.warn('data912 tampoco responde: se actualiza solo Inicio. ' + e2); }
@@ -454,6 +454,9 @@ function fetchByma_(endpoint, body) {
  * (o la propiedad del script del mismo nombre). PROXY_BYMA_TOKEN, opcional, en Propiedades del
  * script si se define la variable TOKEN en Vercel.
  */
+/** Marca de falla reciente: una para el puente y otra para BYMA directo, así no se pisan. */
+function marcaBymaCaido_() { return proxyByma_() ? 'puente_caido' : 'byma_caido'; }
+
 function proxyByma_() {
   const props = PropertiesService.getScriptProperties();
   const url = String(PROXY_BYMA_URL || props.getProperty('PROXY_BYMA_URL') || '').trim();
@@ -462,7 +465,7 @@ function proxyByma_() {
 
 /** Manual: prueba el puente a BYMA y borra la marca de falla, para que la próxima corrida lo use. */
 function probarPuenteByma() {
-  CacheService.getScriptCache().remove('byma_caido');
+  CacheService.getScriptCache().removeAll(['byma_caido', 'puente_caido']);
   if (!proxyByma_()) { console.log('Falta completar PROXY_BYMA_URL al principio del script.'); return; }
   ['public-bonds', 'lebacs'].forEach(ep => {
     try {
