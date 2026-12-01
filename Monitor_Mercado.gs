@@ -231,6 +231,37 @@ function detectarNuevasLetras_(precios, hoy) {
   return nuevas;
 }
 
+/**
+ * Alta de letras cuando los precios vienen de data912 (sin ficha técnica de BYMA). El vencimiento
+ * sale del ticker (S16O6 = 16/10/2026; meses E F M A Y J L G S O N D). Emisión y TEM no están en
+ * data912: la fila se agrega en amarillo y la letra entra en Carry cuando se cargan esos dos datos
+ * (o el VF directo) del resultado de la licitación.
+ */
+function detectarNuevasLetrasSinFicha_(precios, hoy) {
+  const sh = SpreadsheetApp.getActive().getSheetByName('Lecaps_VF');
+  if (!sh) return [];
+  const existentes = new Set(sh.getLastRow() > 1
+    ? sh.getRange(2, 1, sh.getLastRow() - 1, 1).getValues().map(r => String(r[0]).trim()) : []);
+  const MESES = 'EFMAYJLGSOND';
+  const nuevas = [];
+  Object.keys(precios).map(k => k.split('|')[0])
+    .filter((s, i, arr) => /^[ST]\d{2}[EFMAYJLGSOND]\d$/.test(s) && arr.indexOf(s) === i && !existentes.has(s))
+    .forEach(tk => {
+      const dia = Number(tk.slice(1, 3)), mes = MESES.indexOf(tk[3]) + 1, anio = 2020 + Number(tk[4]);
+      const venc = anio + '-' + ('0' + mes).slice(-2) + '-' + ('0' + dia).slice(-2);
+      if (dia < 1 || dia > 31 || venc <= hoy) return;
+      const row = sh.getLastRow() + 1;
+      sh.getRange(row, 1, 1, 7).setValues([[tk, fecha_(venc), '', tk[0] === 'S' ? 'LECAP' : 'BONCAP',
+        'Alta automática (data912) ' + fmt_(hoy) + ': FALTA emisión y TEM de la licitación', '', '']]);
+      sh.getRange(row, 2).setNumberFormat('dd/mm/yyyy');
+      sh.getRange(row, 6).setNumberFormat('dd/mm/yyyy');
+      sh.getRange(row, 3).setNumberFormat('#,##0.0000');
+      sh.getRange(row, 1, 1, 7).setBackground('#FFF2CC');
+      nuevas.push(tk);
+    });
+  return nuevas;
+}
+
 /** Compara nuestra TIR (flujos de la hoja Flujos, al precio de A3) contra la TIR que publica A3. */
 function validarTIR() {
   const r = UrlFetchApp.fetch(A3_URL + 'emisiones/flujofondoscotiz/H', { muteHttpExceptions: true });
@@ -300,21 +331,24 @@ function actualizar() {
   // Precios: BYMA; si no responde, data912 (solo 24hs). Si fallan los dos, se actualiza solo Inicio.
   let precios = {}, bymaCaido = false;
   FUENTE_PRECIOS = 'BYMA';
-  // Si BYMA falló hace menos de 30 min no se reintenta (cada intento fallido tarda ~3 min).
+  // BYMA descarta en silencio las conexiones de los servidores de Google: cada intento tarda ~50 s
+  // en fallar y gasta cuota diaria de ejecución. Tras un fallo no se reintenta por 3 horas; si BYMA
+  // vuelve a aceptar a Google, el script vuelve solo a usarlo.
   const cache = CacheService.getScriptCache();
   try {
-    if (cache.get('byma_caido')) throw new Error('Address unavailable (BYMA caído en los últimos 30 min)');
+    if (cache.get('byma_caido')) throw new Error('Address unavailable (BYMA sin respuesta en las últimas 3 h)');
     precios = traerPreciosByma_();
   }
   catch (e) {
     if (!esErrorTransitorio_(e)) throw e;
-    cache.put('byma_caido', '1', 1800);
+    cache.put('byma_caido', '1', 10800);
     console.warn('BYMA no responde, se prueba data912. ' + e);
     try { precios = traerPreciosData912_(); FUENTE_PRECIOS = 'data912'; }
     catch (e2) { bymaCaido = true; console.warn('data912 tampoco responde: se actualiza solo Inicio. ' + e2); }
   }
-  if (!bymaCaido && FUENTE_PRECIOS === 'BYMA') {      // el alta usa las fichas técnicas de BYMA
-    try { detectarNuevasLetras_(precios, hoy); } catch (e) { Logger.log('Alta automática de letras: ' + e); }
+  if (!bymaCaido) {   // con BYMA, alta completa desde la ficha técnica; con data912, alta desde el ticker
+    try { FUENTE_PRECIOS === 'BYMA' ? detectarNuevasLetras_(precios, hoy) : detectarNuevasLetrasSinFicha_(precios, hoy); }
+    catch (e) { Logger.log('Alta automática de letras: ' + e); }
   }
   const ust = traerUST10y_();
   const rp = traerRiesgoPais_();
@@ -402,7 +436,9 @@ function fetchByma_(endpoint, body) {
       if (code === 200) return r.getContentText();
       if (code < 500 || i >= esperas.length) throw new Error('BYMA ' + endpoint + ' HTTP ' + code);
     } catch (e) {
-      if (i >= esperas.length || /HTTP [1-4]\d\d/.test(String(e))) throw e;
+      // Solo se reintenta un error 5xx de BYMA. Si no conecta ("Dirección no disponible") no se
+      // reintenta: cada intento tarda ~50 s y, si es un bloqueo por exceso de pedidos, lo renueva.
+      if (i >= esperas.length || !/HTTP 5\d\d/.test(String(e))) throw e;
     }
     Utilities.sleep(esperas[i]);
   }
