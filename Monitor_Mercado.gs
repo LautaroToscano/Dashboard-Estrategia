@@ -24,7 +24,7 @@ const BYMA_URL = 'https://open.bymadata.com.ar/vanoms-be-core/rest/api/bymadata/
 const A3_URL = 'https://api.marketdata.mae.com.ar/api/';
 const BCRA_URL = 'https://api.bcra.gob.ar/estadisticas/v4.0/Monetarias/';
 // Puente a BYMA por Vercel (api/byma.js del repo). Vacío = se le pide a BYMA directo desde Google.
-const PROXY_BYMA_URL = '';
+const PROXY_BYMA_URL = 'https://dashboard-estrategia.vercel.app/api/byma';
 let FUENTE_PRECIOS = 'BYMA';   // 'BYMA' o 'data912' (respaldo); lo fija actualizar() en cada corrida
 const CIERRE_FOREX = 1500;   // hora (HHmm) del cierre de la rueda FOREX de A3: desde ahí el pase usa VWAP
 
